@@ -149,6 +149,10 @@
         }
         button:hover { opacity: 0.8; }
     </style>
+    <!-- Firebase API key meta (replace with your key or inject at deploy) -->
+    <meta name="firebase-api-key" content="REPLACE_WITH_YOUR_FIREBASE_API_KEY">
+    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
 </head>
 <body>
     <div class="main-container">
@@ -172,12 +176,22 @@
                 <select id="pdf-select">
                     <!-- Options will be populated dynamically by JavaScript -->
                 </select>
-                <label id="goto-page-label" for="goto-page-input" style="margin-left: 1rem;">اذهب لصفحة:</label>
+                <label id="goto-page-label" for="goto-page-input" class="go-to-page-margin">اذهب لصفحة:</label>
                 <input type="number" id="goto-page-input" min="1">
-                <div class="pagination-controls" style="margin-left: 1rem;">
+                <div class="pagination-controls">
                     <button id="prev-page">‹‹ السابق</button>
                     <span id="page-num-display"></span>
                     <button id="next-page">التالي ››</button>
+                </div>
+                <div id="auth-controls" style="display:flex;gap:0.5rem;align-items:center;margin-right:1rem;">
+                    <form id="auth-form" style="display:flex;gap:0.5rem;align-items:center;">
+                        <input id="auth-email" type="email" placeholder="البريد الإلكتروني" style="padding:6px;border-radius:4px;border:1px solid rgba(255,255,255,0.05);background:transparent;color:var(--text-color)">
+                        <input id="auth-password" type="password" placeholder="كلمة المرور" style="padding:6px;border-radius:4px;border:1px solid rgba(255,255,255,0.05);background:transparent;color:var(--text-color)">
+                        <button id="auth-signin" type="button">تسجيل دخول</button>
+                        <button id="auth-signup" type="button">تسجيل</button>
+                    </form>
+                    <span id="user-status">غير مسجل</span>
+                    <button id="btn-logout" style="display:none">تسجيل خروج</button>
                 </div>
             </div>
             <div class="pdf-display-area">
@@ -228,6 +242,7 @@
             leftPageNum: 1,
         };
         let pdfPositions = {}; // Object to hold page number for each book, loaded from Firebase
+        let appInitialized = false; // ensure initialize() runs once after auth state resolves
 
         // --- Functions ---
         async function saveState() {
@@ -235,13 +250,13 @@
                 pdfPositions[state.pdfName] = state.leftPageNum;
             }
             try {
+                const token = localStorage.getItem('idToken');
+                const headers = { 'Content-Type': 'application/json' };
+                if (token) headers['Authorization'] = 'Bearer ' + token;
                 await fetch('/api/preferences', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        last_opened_pdf: state.pdfName,
-                        pdf_positions: pdfPositions
-                    })
+                    headers,
+                    body: JSON.stringify({ data: { last_opened_pdf: state.pdfName, pdf_positions: pdfPositions } })
                 });
             } catch (error) {
                 console.error("Failed to save state:", error);
@@ -251,9 +266,18 @@
         function renderPages() {
             const leftNum = state.leftPageNum;
             const rightNum = leftNum + 1;
+            // compute target width from container and device pixel ratio
+            const leftContainerWidth = leftPdfImage.parentElement.clientWidth || Math.floor(window.innerWidth/2);
+            const dpr = window.devicePixelRatio || 1;
+            const targetW = Math.round(Math.max(300, Math.min(2500, leftContainerWidth * dpr)));
+
+            function makeUrl(page) {
+                return `/api/pdf-page/${state.pdfName}/${page}?w=${targetW}&fmt=webp`;
+            }
 
             if (leftNum > 0 && leftNum <= state.totalNumPages) {
-                leftPdfImage.src = `/api/pdf-page/${state.pdfName}/${leftNum}`;
+                leftPdfImage.loading = 'eager';
+                leftPdfImage.src = makeUrl(leftNum);
                 fetchComments('left', leftNum);
             } else {
                 leftPdfImage.src = '';
@@ -264,8 +288,15 @@
             }
 
             if (rightNum > 0 && rightNum <= state.totalNumPages) {
-                rightPdfImage.src = `/api/pdf-page/${state.pdfName}/${rightNum}`;
+                rightPdfImage.loading = 'lazy';
+                rightPdfImage.src = makeUrl(rightNum);
                 fetchComments('right', rightNum);
+                // prefetch the next page after the right page
+                const nextToPrefetch = rightNum + 1;
+                if (nextToPrefetch <= state.totalNumPages) {
+                    const p = new Image();
+                    p.src = makeUrl(nextToPrefetch);
+                }
             } else {
                 rightPdfImage.src = '';
                 document.getElementById('right-comment-text').value = '';
@@ -277,6 +308,13 @@
             let displayLeft = leftNum > 0 && leftNum <= state.totalNumPages ? leftNum : '-';
             let displayRight = rightNum > 0 && rightNum <= state.totalNumPages ? rightNum : '-';
             pageNumDisplay.textContent = `صفحة ${displayLeft} - ${displayRight} / ${state.totalNumPages}`;
+            // also prefetch previous page (fast back-navigation)
+            const prevToPrefetch = leftNum - 1;
+            if (prevToPrefetch > 0) {
+                const p2 = new Image();
+                p2.src = `/api/pdf-page/${state.pdfName}/${prevToPrefetch}?w=${targetW}&fmt=webp`;
+            }
+
             saveState();
         }
 
@@ -339,18 +377,27 @@
             const textEl = side === 'left' ? document.getElementById('left-comment-text') : document.getElementById('right-comment-text');
             const line = lineEl.value;
             const comment = textEl.value.trim();
+            const token = localStorage.getItem('idToken');
 
             if (comment && pageNum > 0 && pageNum <= state.totalNumPages) {
                 try {
-                    await fetch(`/api/comments/${state.pdfName}/${pageNum}`, {
+                    const headers = { 'Content-Type': 'application/json' };
+                    if (token) headers['Authorization'] = 'Bearer ' + token;
+                    const res = await fetch(`/api/comments/${state.pdfName}/${pageNum}`, {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
+                        headers,
                         body: JSON.stringify({ comment, line_number: line })
                     });
+                    if (!res.ok) {
+                        const err = await res.json().catch(()=>({detail:'Failed'}));
+                        console.error('Post comment failed', err);
+                        alert(err.detail || err.message || 'فشل في إضافة التعليق');
+                        return;
+                    }
                     lineEl.value = '';
                     textEl.value = '';
                     fetchComments(side, pageNum);
-                } catch (error) { console.error(`Error posting ${side} comment:`, error); }
+                } catch (error) { console.error(`Error posting ${side} comment:`, error); alert('خطأ في إضافة التعليق.'); }
             }
         }
         
@@ -358,16 +405,113 @@
             const password = prompt("أدخل كلمة المرور للحذف:");
             if (password === null) return;
             try {
+                const token = localStorage.getItem('idToken');
+                const headers = { 'Content-Type': 'application/json' };
+                if (token) headers['Authorization'] = 'Bearer ' + token;
                 const response = await fetch(`/api/comments/${state.pdfName}/${pageNum}/${commentId}`, {
                     method: 'DELETE',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers,
                     body: JSON.stringify({ password })
                 });
                 const result = await response.json();
                 alert(result.message || result.detail);
                 if (response.ok) fetchComments(side, pageNum);
-            } catch (error) { console.error(`Error deleting ${side} comment:`, error); }
+            } catch (error) { console.error(`Error deleting ${side} comment:`, error); alert('خطأ في حذف التعليق.'); }
         }
+
+        // --- Firebase Auth Setup (fetch config from server) ---
+        (async function setupFirebaseAuth(){
+            try {
+                const resp = await fetch('/api/firebase-config');
+                const cfg = await resp.json().catch(()=>({apiKey: ''}));
+                const apiKey = cfg.apiKey || '';
+                if (!apiKey) {
+                    console.warn('Firebase API key not provided by server; authentication disabled.');
+                }
+
+                const firebaseConfig = { apiKey };
+                if (typeof firebase !== 'undefined' && firebase.apps && !firebase.apps.length) {
+                    firebase.initializeApp(firebaseConfig);
+                }
+
+                const authForm = document.getElementById('auth-form');
+                const authEmail = document.getElementById('auth-email');
+                const authPassword = document.getElementById('auth-password');
+                const authSignin = document.getElementById('auth-signin');
+                const authSignup = document.getElementById('auth-signup');
+                const btnLogout = document.getElementById('btn-logout');
+                const userStatus = document.getElementById('user-status');
+
+                function updateUIForUser(user) {
+                    if (user) {
+                        user.getIdToken().then(t => localStorage.setItem('idToken', t));
+                        userStatus.textContent = user.email || user.uid;
+                        btnLogout.style.display = 'inline-block';
+                        if (authForm) authForm.style.display = 'none';
+                    } else {
+                        localStorage.removeItem('idToken');
+                        userStatus.textContent = 'غير مسجل';
+                        btnLogout.style.display = 'none';
+                        if (authForm) authForm.style.display = 'flex';
+                    }
+                }
+
+                if (typeof firebase !== 'undefined' && firebase.auth) {
+                    firebase.auth().onAuthStateChanged(async user => {
+                        updateUIForUser(user);
+                        const token = user ? await user.getIdToken() : null;
+                        // always reload app state on auth change to reflect per-user prefs
+                        await loadAppState(token);
+                    });
+
+                    // prevent form submit reload
+                    if (authForm) {
+                        authForm.addEventListener('submit', (e) => { e.preventDefault(); });
+                    }
+
+                    if (authSignin) {
+                        authSignin.addEventListener('click', async () => {
+                            const email = authEmail.value && authEmail.value.trim();
+                            const password = authPassword.value || '';
+                            if (!email || !password) { alert('أدخل البريد الإلكتروني وكلمة المرور'); return; }
+                            try {
+                                const cred = await firebase.auth().signInWithEmailAndPassword(email, password);
+                                const token = await cred.user.getIdToken();
+                                localStorage.setItem('idToken', token);
+                                updateUIForUser(cred.user);
+                            } catch (e) { console.error('Login failed', e); alert('فشل في تسجيل الدخول'); }
+                        });
+                    }
+
+                    if (authSignup) {
+                        authSignup.addEventListener('click', async () => {
+                            const email = authEmail.value && authEmail.value.trim();
+                            const password = authPassword.value || '';
+                            if (!email || !password) { alert('أدخل البريد الإلكتروني وكلمة المرور'); return; }
+                            try {
+                                const cred = await firebase.auth().createUserWithEmailAndPassword(email, password);
+                                const token = await cred.user.getIdToken();
+                                localStorage.setItem('idToken', token);
+                                updateUIForUser(cred.user);
+                            } catch (e) { console.error('Signup failed', e); alert('فشل في التسجيل'); }
+                        });
+                    }
+
+                    btnLogout.addEventListener('click', async () => {
+                        try { await firebase.auth().signOut(); updateUIForUser(null); } catch (e) { console.error(e); }
+                    });
+                } else {
+                    console.warn('Firebase SDK not loaded; auth buttons will not function.');
+                    if (!appInitialized) {
+                        appInitialized = true;
+                        // no firebase SDK: load public app state
+                        await loadAppState(null);
+                    }
+                }
+            } catch (err) {
+                console.error('Auth setup error', err);
+            }
+        })();
 
         // --- Event Listeners ---
         prevPageBtn.addEventListener('click', () => {
@@ -395,13 +539,22 @@
         leftCommentForm.addEventListener('submit', (e) => { e.preventDefault(); postComment('left'); });
         rightCommentForm.addEventListener('submit', (e) => { e.preventDefault(); postComment('right'); });
 
-        // --- Initial Load ---
-        async function initialize() {
+        // --- App State Loader ---
+        async function loadAppState(token) {
             try {
-                const prefsResponse = await fetch('/api/preferences');
-                const savedPrefs = await prefsResponse.json();
+                let savedPrefs = { last_opened_pdf: null, pdf_positions: {} };
+                if (token) {
+                    try {
+                        const prefsResponse = await fetch('/api/preferences', { headers: { 'Authorization': 'Bearer ' + token } });
+                        if (prefsResponse.ok) {
+                            savedPrefs = await prefsResponse.json();
+                        } else {
+                            console.warn('Could not load preferences (status:', prefsResponse.status, ')');
+                        }
+                    } catch (e) { console.warn('Failed to fetch preferences:', e); }
+                }
                 pdfPositions = savedPrefs.pdf_positions || {};
-                
+
                 const pdfsResponse = await fetch('/api/list-pdfs');
                 const pdfFiles = await pdfsResponse.json();
 
@@ -412,24 +565,24 @@
                     option.textContent = pdfName;
                     pdfSelect.appendChild(option);
                 });
-                
-                const lastOpenedPdf = savedPrefs.last_opened_pdf || (pdfFiles[0] || null);
-                
-                if (lastOpenedPdf) {
-                    // Use the per-book position if available, otherwise default to 1
-                    const lastPageForThisPdf = pdfPositions[lastOpenedPdf] || 1;
-                    loadPdf(lastOpenedPdf, lastPageForThisPdf);
-                } else {
-                    document.body.innerHTML = "<h1>No PDFs found.</h1>";
-                }
 
+                const lastOpenedPdf = savedPrefs.last_opened_pdf || (pdfFiles[0] || null);
+
+                if (lastOpenedPdf) {
+                    loadPdf(lastOpenedPdf);
+                } else {
+                    if (pdfFiles.length === 0) {
+                        document.body.innerHTML = "<h1>No PDFs found.</h1>";
+                    } else {
+                        // default to first PDF without changing saved prefs
+                        loadPdf(pdfFiles[0]);
+                    }
+                }
             } catch (error) {
-                console.error("Failed to initialize application:", error);
+                console.error("Failed to load app state:", error);
                 document.body.innerHTML = "<h1>Failed to initialize application. Check server logs.</h1>";
             }
         }
-
-        initialize();
     </script>
 </body>
 </html>

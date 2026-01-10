@@ -8,6 +8,3 @@ __pycache__/
 
 # SQLite database file (from previous attempts)
 comments.db
-
-#backup
-back
